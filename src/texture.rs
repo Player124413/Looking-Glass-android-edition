@@ -136,7 +136,77 @@ const ETC_MODS: [[i32; 2]; 8] = [
     [47, 183],
 ];
 
-const EAC_TABLE_11: [i32; 8] = [-3, -5, -7, -9, 2, 4, 6, 8];
+const EAC_TABLES: [[i32; 8]; 16] = [
+    [-3, -6, -9, -15, 2, 5, 8, 14],
+    [-3, -7, -10, -13, 2, 6, 9, 12],
+    [-2, -5, -8, -13, 1, 4, 7, 12],
+    [-2, -4, -6, -13, 1, 3, 5, 12],
+    [-3, -6, -8, -12, 2, 5, 7, 11],
+    [-3, -7, -9, -11, 2, 6, 8, 10],
+    [-4, -7, -8, -11, 3, 6, 7, 10],
+    [-3, -5, -8, -11, 2, 4, 7, 10],
+    [-2, -6, -8, -10, 1, 5, 7, 9],
+    [-2, -5, -8, -10, 1, 4, 7, 9],
+    [-2, -4, -8, -10, 1, 3, 7, 9],
+    [-2, -5, -7, -10, 1, 4, 6, 9],
+    [-3, -4, -7, -10, 2, 3, 6, 9],
+    [-1, -2, -3, -10, 0, 1, 2, 9],
+    [-4, -6, -8, -9, 3, 5, 7, 8],
+    [-3, -5, -7, -9, 2, 4, 6, 8],
+];
+
+const EAC_MIN: [i32; 16] = build_eac_extremes(false);
+const EAC_MAX: [i32; 16] = build_eac_extremes(true);
+
+const fn build_eac_extremes(max_side: bool) -> [i32; 16] {
+    let mut out = [0i32; 16];
+    let mut t = 0usize;
+    while t < 16 {
+        let mut v = EAC_TABLES[t][0];
+        let mut i = 1usize;
+        while i < 8 {
+            if (max_side && EAC_TABLES[t][i] > v) || (!max_side && EAC_TABLES[t][i] < v) {
+                v = EAC_TABLES[t][i];
+            }
+            i += 1;
+        }
+        out[t] = v;
+        t += 1;
+    }
+    out
+}
+
+/// Alpha test thresholds matching the shaders: alpha > 0 (GT0), alpha >= 90 (<0.35), alpha >= 128 (GE128).
+const CLASS_OF_ALPHA: [u8; 256] = build_class_table();
+
+const fn build_class_table() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i > 0) as u8 | (((i >= 90) as u8) << 1) | (((i >= 128) as u8) << 2);
+        i += 1;
+    }
+    t
+}
+
+const CUT_PEN: [[i32; 8]; 8] = build_cut_pen();
+
+const fn build_cut_pen() -> [[i32; 8]; 8] {
+    let mut m = [[0i32; 8]; 8];
+    let mut s = 0usize;
+    while s < 8 {
+        let mut d = 0usize;
+        while d < 8 {
+            let x = s ^ d;
+            m[s][d] = (((x & 1) != 0) as i32) * 4096
+                + (((x & 2) != 0) as i32) * 2048
+                + (((x & 4) != 0) as i32) * 1024;
+            d += 1;
+        }
+        s += 1;
+    }
+    m
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Etc2Level {
@@ -154,7 +224,7 @@ pub struct Etc2Mipchain {
 }
 
 impl Etc2Mipchain {
-    const MAGIC: &'static [u8; 8] = b"LGETC2V1";
+    const MAGIC: &'static [u8; 8] = b"LGETC2V2";
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let payload_bytes: usize = self.levels.iter().map(|l| 8 + l.bytes.len()).sum();
@@ -360,44 +430,216 @@ pub fn encode_etc2_rgb8_block(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
 }
 
 /// Encode a 4x4 block's alpha channel into an 8-byte EAC 8-bit alpha block.
+/// Constant and {0, 255} blocks are encoded losslessly; other blocks pick the candidate
+/// header minimizing squared error plus penalties for crossing the shader cutout thresholds.
 pub fn encode_eac_alpha_block(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
-    let mut min_a = 255u8;
-    let mut max_a = 0u8;
+    let mut min_a = 255i32;
+    let mut max_a = 0i32;
+    let mut binary_only = true;
     for p in pixels {
-        min_a = min_a.min(p[3]);
-        max_a = max_a.max(p[3]);
+        let a = p[3] as i32;
+        if a < min_a {
+            min_a = a;
+        }
+        if a > max_a {
+            max_a = a;
+        }
+        if a != 0 && a != 255 {
+            binary_only = false;
+        }
     }
     if min_a == max_a {
         // Table 13 entry 4 has modifier 0 -> exact lossless constant alpha.
-        let word = ((min_a as u64) << 56)
-            | (1u64 << 52)
-            | (13u64 << 48)
-            | 0x9249_2492_4924u64;
+        let word = ((min_a as u64) << 56) | (1u64 << 52) | (13u64 << 48) | 0x9249_2492_4924u64;
         return word.to_be_bytes();
     }
-    let base = ((min_a as i32 + max_a as i32 + 1) >> 1).clamp(0, 255);
-    let span = (max_a - min_a) as i32;
-    let mult = ((span + 16) / 17).clamp(1, 15);
+    if binary_only {
+        // Table 0 with mult 15 and base 225: selector 3 -> 225 - 15*15 = 0, selector 7 -> 435 -> 255.
+        let mut indices = 0u64;
+        for (k, p) in pixels.iter().enumerate() {
+            let sel = if p[3] == 255 { 7u64 } else { 3u64 };
+            indices |= sel << ((15 - k) * 3);
+        }
+        let word = (225u64 << 56) | (15u64 << 52) | indices;
+        return word.to_be_bytes();
+    }
+
+    const CAND_TABLES: [usize; 3] = [11, 13, 15];
+    let span = max_a - min_a;
+    let mut sa_arr = [0i32; 16];
+    let mut src_cls = [0usize; 16];
+    for k in 0..16 {
+        let a = pixels[k][3] as usize;
+        sa_arr[k] = a as i32;
+        src_cls[k] = CLASS_OF_ALPHA[a] as usize;
+    }
+    let mut best_cost = i32::MAX;
+    let mut best_base = 0i32;
+    let mut best_mult = 1i32;
+    let mut best_table = 11usize;
+    for t in CAND_TABLES {
+        let row = &EAC_TABLES[t];
+        let mlo = EAC_MIN[t];
+        let mhi = EAC_MAX[t];
+        let mr = mhi - mlo;
+        let me = ((span * 2 + mr) / (2 * mr)).clamp(1, 15);
+        for mi in 0..2 {
+            let mult = if mi == 0 { me } else { (me + 1).min(15) };
+            if mi == 1 && mult == me {
+                continue;
+            }
+            let b1 = (min_a - mlo * mult).clamp(0, 255);
+            let b2 = (max_a - mhi * mult).clamp(0, 255);
+            for (bi, &base) in [b1, b2].iter().enumerate() {
+                if bi == 1 && b2 == b1 {
+                    continue;
+                }
+                let mut vals = [0i32; 8];
+                let mut vc = [0usize; 8];
+                for i in 0..8 {
+                    let v = (base + row[i] * mult).clamp(0, 255);
+                    vals[i] = v;
+                    vc[i] = CLASS_OF_ALPHA[v as usize] as usize;
+                }
+                let mut cost = 0i32;
+                for k in 0..16 {
+                    let sa = sa_arr[k];
+                    let pc = &CUT_PEN[src_cls[k]];
+                    let mut be = i32::MAX;
+                    for i in 0..8 {
+                        let d = vals[i] - sa;
+                        let c = d * d + pc[vc[i]];
+                        if c < be {
+                            be = c;
+                        }
+                    }
+                    cost += be;
+                    if cost >= best_cost {
+                        break;
+                    }
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_base = base;
+                    best_mult = mult;
+                    best_table = t;
+                }
+            }
+        }
+    }
+
+    let row = &EAC_TABLES[best_table];
     let mut indices = 0u64;
-    for (k, p) in pixels.iter().enumerate() {
-        let a = p[3] as i32;
+    for k in 0..16 {
+        let sa = sa_arr[k];
+        let pc = &CUT_PEN[src_cls[k]];
         let mut best_idx = 0u64;
-        let mut best_err = i32::MAX;
-        for (idx, &m) in EAC_TABLE_11.iter().enumerate() {
-            let val = (base + m * mult).clamp(0, 255);
-            let err = (val - a).abs();
-            if err < best_err {
-                best_err = err;
+        let mut best_e = i32::MAX;
+        for (idx, &m) in row.iter().enumerate() {
+            let val = (best_base + m * best_mult).clamp(0, 255);
+            let e = (val - sa) * (val - sa) + pc[CLASS_OF_ALPHA[val as usize] as usize];
+            if e < best_e {
+                best_e = e;
                 best_idx = idx as u64;
             }
         }
         indices |= best_idx << ((15 - k) * 3);
     }
-    let word = ((base as u64) << 56) | ((mult as u64) << 52) | (11u64 << 48) | indices;
+    let word = ((best_base as u64) << 56)
+        | ((best_mult as u64) << 52)
+        | ((best_table as u64) << 48)
+        | indices;
     word.to_be_bytes()
 }
 
-pub fn compress_etc2_level(width: u16, height: u16, rgba: &[u8], has_alpha: bool) -> Vec<u8> {
+/// Whether this material stage draws through an opaque cutout (`GT0`, `GE128` or `<0.35`) that
+/// always discards `alpha == 0` texels. For those stages the RGB under fully transparent matte
+/// is never drawn directly, so filling it from nearby opaque texels and weighting downsampled
+/// RGB by alpha keeps skirt lace / cutout edges blue instead of white without affecting blends.
+pub fn stage_uses_alpha_cutout(stage: &crate::materials::Stage) -> bool {
+    stage.blend == crate::materials::Blend::Opaque && matches!(stage.alpha_test, 1 | 2 | 4)
+}
+
+/// Replace RGB of `alpha == 0` texels with the RGB of the nearest seed texel (preferring
+/// `alpha >= 90`, falling back to `alpha > 0`) via 4-connected multi-source BFS. Alpha itself
+/// is never modified, so cutout shaders and EAC alpha encoding see identical coverage.
+fn dilate_transparent_rgb(width: u16, height: u16, rgba: &mut [u8]) {
+    let w = width as usize;
+    let h = height as usize;
+    let n = w * h;
+    if w == 0 || h == 0 || rgba.len() < n * 4 {
+        return;
+    }
+    if !rgba[..n * 4].chunks_exact(4).any(|p| p[3] == 0) {
+        return;
+    }
+    for min_alpha in [90u8, 1u8] {
+        let mut src = vec![u32::MAX; n];
+        let mut queue = Vec::with_capacity(n);
+        for i in 0..n {
+            if rgba[i * 4 + 3] >= min_alpha {
+                src[i] = i as u32;
+                queue.push(i as u32);
+            }
+        }
+        if queue.is_empty() {
+            continue;
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head] as usize;
+            head += 1;
+            let cx = cur % w;
+            let cy = cur / w;
+            let from = src[cur];
+            if cx + 1 < w && src[cur + 1] == u32::MAX {
+                src[cur + 1] = from;
+                queue.push((cur + 1) as u32);
+            }
+            if cx > 0 && src[cur - 1] == u32::MAX {
+                src[cur - 1] = from;
+                queue.push((cur - 1) as u32);
+            }
+            if cy + 1 < h && src[cur + w] == u32::MAX {
+                src[cur + w] = from;
+                queue.push((cur + w) as u32);
+            }
+            if cy > 0 && src[cur - w] == u32::MAX {
+                src[cur - w] = from;
+                queue.push((cur - w) as u32);
+            }
+        }
+        for i in 0..n {
+            if rgba[i * 4 + 3] == 0 {
+                let s = src[i];
+                if s != u32::MAX {
+                    let s = (s as usize) * 4;
+                    let (r, g, b) = (rgba[s], rgba[s + 1], rgba[s + 2]);
+                    rgba[i * 4] = r;
+                    rgba[i * 4 + 1] = g;
+                    rgba[i * 4 + 2] = b;
+                }
+            }
+        }
+        return;
+    }
+}
+
+pub fn compress_etc2_level(
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+    has_alpha: bool,
+    cutout_alpha: bool,
+) -> Vec<u8> {
+    let work: std::borrow::Cow<'_, [u8]> = if cutout_alpha {
+        let mut v = rgba.to_vec();
+        dilate_transparent_rgb(width, height, &mut v);
+        std::borrow::Cow::Owned(v)
+    } else {
+        std::borrow::Cow::Borrowed(rgba)
+    };
+    let data = work.as_ref();
     let w = width as usize;
     let h = height as usize;
     let bx_count = w.div_ceil(4);
@@ -412,12 +654,7 @@ pub fn compress_etc2_level(width: u16, height: u16, rgba: &[u8], has_alpha: bool
                 for y in 0..4 {
                     let py = (by * 4 + y).min(h - 1);
                     let src = (py * w + px) * 4;
-                    block_pixels[x * 4 + y] = [
-                        rgba[src],
-                        rgba[src + 1],
-                        rgba[src + 2],
-                        rgba[src + 3],
-                    ];
+                    block_pixels[x * 4 + y] = [data[src], data[src + 1], data[src + 2], data[src + 3]];
                 }
             }
             if has_alpha {
@@ -429,7 +666,12 @@ pub fn compress_etc2_level(width: u16, height: u16, rgba: &[u8], has_alpha: bool
     out
 }
 
-pub fn downsample_2x(width: u16, height: u16, rgba: &[u8]) -> (u16, u16, Vec<u8>) {
+pub fn downsample_2x(
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+    alpha_weighted: bool,
+) -> (u16, u16, Vec<u8>) {
     let nw = (width / 2).max(1);
     let nh = (height / 2).max(1);
     let w = width as usize;
@@ -446,40 +688,71 @@ pub fn downsample_2x(width: u16, height: u16, rgba: &[u8]) -> (u16, u16, Vec<u8>
             let i01 = (y1 * w + x0) * 4;
             let i11 = (y1 * w + x1) * 4;
             let dst = (y * nw as usize + x) * 4;
-            for c in 0..4 {
-                out[dst + c] = ((rgba[i00 + c] as u16
-                    + rgba[i10 + c] as u16
-                    + rgba[i01 + c] as u16
-                    + rgba[i11 + c] as u16
-                    + 2)
-                    >> 2) as u8;
+            let a00 = rgba[i00 + 3] as u32;
+            let a10 = rgba[i10 + 3] as u32;
+            let a01 = rgba[i01 + 3] as u32;
+            let a11 = rgba[i11 + 3] as u32;
+            let wsum = a00 + a10 + a01 + a11;
+            for c in 0..3 {
+                out[dst + c] = if alpha_weighted && wsum > 0 {
+                    ((rgba[i00 + c] as u32 * a00
+                        + rgba[i10 + c] as u32 * a10
+                        + rgba[i01 + c] as u32 * a01
+                        + rgba[i11 + c] as u32 * a11
+                        + wsum / 2)
+                        / wsum) as u8
+                } else {
+                    ((rgba[i00 + c] as u32
+                        + rgba[i10 + c] as u32
+                        + rgba[i01 + c] as u32
+                        + rgba[i11 + c] as u32
+                        + 2)
+                        >> 2) as u8
+                };
             }
+            out[dst + 3] = ((wsum + 2) >> 2) as u8;
         }
     }
     (nw, nh, out)
 }
 
-pub fn build_etc2_mipchain(image: RgbaImage, max_dim: u16, mipmaps: bool) -> Etc2Mipchain {
+pub fn build_etc2_mipchain(
+    image: RgbaImage,
+    max_dim: u16,
+    mipmaps: bool,
+    cutout_alpha: bool,
+) -> Etc2Mipchain {
     let orig_width = image.width;
     let orig_height = image.height;
     let has_alpha = image.pixels.chunks_exact(4).any(|p| p[3] < 255);
     let mut w = image.width;
     let mut h = image.height;
     let mut pixels = image.pixels;
+    if has_alpha && cutout_alpha {
+        // Clean white matte out of transparent texels before pre-scaling and mipmap generation
+        // so plain-RGB fallback averages (all 4 texels alpha == 0) stay skirt-blue too.
+        dilate_transparent_rgb(w, h, &mut pixels);
+    }
     while (w > max_dim || h > max_dim) && (w > 1 || h > 1) {
-        (w, h, pixels) = downsample_2x(w, h, &pixels);
+        let (nw, nh, next) = downsample_2x(w, h, &pixels, cutout_alpha);
+        w = nw;
+        h = nh;
+        pixels = next;
     }
     let mut levels = Vec::new();
     loop {
         levels.push(Etc2Level {
             width: w,
             height: h,
-            bytes: compress_etc2_level(w, h, &pixels, has_alpha),
+            bytes: compress_etc2_level(w, h, &pixels, has_alpha, cutout_alpha),
         });
         if !mipmaps || (w == 1 && h == 1) {
             break;
         }
-        (w, h, pixels) = downsample_2x(w, h, &pixels);
+        let (nw, nh, next) = downsample_2x(w, h, &pixels, cutout_alpha);
+        w = nw;
+        h = nh;
+        pixels = next;
     }
     Etc2Mipchain {
         orig_width,
@@ -489,14 +762,19 @@ pub fn build_etc2_mipchain(image: RgbaImage, max_dim: u16, mipmaps: bool) -> Etc
     }
 }
 
-fn cache_file_path(key: &str, max_dim: u16, mipmaps: bool) -> Option<std::path::PathBuf> {
+fn cache_file_path(
+    key: &str,
+    max_dim: u16,
+    mipmaps: bool,
+    cutout_alpha: bool,
+) -> Option<std::path::PathBuf> {
     let dir = crate::android::etc2_cache_dir()?;
     let mut hash = 0xcbf29ce484222325u64;
     for &b in key.as_bytes() {
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    hash ^= (max_dim as u64) << 1 | u64::from(mipmaps);
+    hash ^= ((max_dim as u64) << 2) | ((u64::from(mipmaps)) << 1) | u64::from(cutout_alpha);
     hash = hash.wrapping_mul(0x100000001b3);
     Some(dir.join(format!("{hash:016x}.etc2")))
 }
@@ -624,6 +902,7 @@ pub fn upload_gpu_unscaled(
         repeat,
         mipmaps,
         if crate::android::is_android() { 8192 } else { 4096 },
+        false,
     )
 }
 
@@ -633,9 +912,10 @@ pub fn upload_gpu(
     image: RgbaImage,
     repeat: bool,
     mipmaps: bool,
+    cutout_alpha: bool,
 ) -> macroquad::prelude::Texture2D {
     let max_dim = crate::android::active_preset().max_texture_size();
-    upload_gpu_with_limit(cache_key, image, repeat, mipmaps, max_dim)
+    upload_gpu_with_limit(cache_key, image, repeat, mipmaps, max_dim, cutout_alpha)
 }
 
 fn upload_gpu_with_limit(
@@ -644,11 +924,14 @@ fn upload_gpu_with_limit(
     repeat: bool,
     mipmaps: bool,
     max_dim: u16,
+    cutout_alpha: bool,
 ) -> macroquad::prelude::Texture2D {
     if !crate::android::is_android() || (image.width < 4 && image.height < 4) {
         return upload_rgba8_fallback(&image, repeat, mipmaps);
     }
-    let cache_path = (!cache_key.is_empty()).then(|| cache_file_path(cache_key, max_dim, mipmaps)).flatten();
+    let cache_path = (!cache_key.is_empty())
+        .then(|| cache_file_path(cache_key, max_dim, mipmaps, cutout_alpha))
+        .flatten();
     if let Some(path) = &cache_path {
         if let Ok(bytes) = std::fs::read(path) {
             if let Some(chain) = Etc2Mipchain::from_bytes(&bytes) {
@@ -663,7 +946,7 @@ fn upload_gpu_with_limit(
         height: image.height,
         pixels: image.pixels.clone(),
     };
-    let chain = build_etc2_mipchain(image, max_dim, mipmaps);
+    let chain = build_etc2_mipchain(image, max_dim, mipmaps, cutout_alpha);
     if let Some(path) = &cache_path {
         let _ = std::fs::write(path, chain.to_bytes());
     }
@@ -672,7 +955,7 @@ fn upload_gpu_with_limit(
 }
 
 thread_local! {
-    static GPU_CACHE: std::cell::RefCell<BTreeMap<(String, u16, bool, bool), macroquad::prelude::Texture2D>> =
+    static GPU_CACHE: std::cell::RefCell<BTreeMap<(String, u16, bool, bool, bool), macroquad::prelude::Texture2D>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
@@ -683,14 +966,15 @@ pub fn load_gpu(
     path: &str,
     repeat: bool,
     mipmaps: bool,
+    cutout_alpha: bool,
 ) -> Result<macroquad::prelude::Texture2D> {
     if crate::android::is_android() {
         let max_dim = crate::android::active_preset().max_texture_size();
-        let mem_key = (path.to_owned(), max_dim, repeat, mipmaps);
+        let mem_key = (path.to_owned(), max_dim, repeat, mipmaps, cutout_alpha);
         if let Some(tex) = GPU_CACHE.with(|c| c.borrow().get(&mem_key).cloned()) {
             return Ok(tex);
         }
-        if let Some(cache_path) = cache_file_path(path, max_dim, mipmaps) {
+        if let Some(cache_path) = cache_file_path(path, max_dim, mipmaps, cutout_alpha) {
             if let Ok(bytes) = std::fs::read(&cache_path) {
                 if let Some(chain) = Etc2Mipchain::from_bytes(&bytes) {
                     if let Some(tex) = upload_etc2_mipchain(&chain, repeat) {
@@ -706,7 +990,7 @@ pub fn load_gpu(
             }
         }
         let image = decode(assets, path)?;
-        let tex = upload_gpu(path, image, repeat, mipmaps);
+        let tex = upload_gpu(path, image, repeat, mipmaps, cutout_alpha);
         GPU_CACHE.with(|c| {
             let mut map = c.borrow_mut();
             if map.len() < 1536 {
@@ -716,7 +1000,7 @@ pub fn load_gpu(
         return Ok(tex);
     }
     let image = decode(assets, path)?;
-    Ok(upload_gpu(path, image, repeat, mipmaps))
+    Ok(upload_gpu(path, image, repeat, mipmaps, cutout_alpha))
 }
 
 #[cfg(test)]
@@ -754,6 +1038,7 @@ mod tests {
             },
             8,
             true,
+            false,
         );
         assert!(!chain.has_alpha);
         assert_eq!(chain.orig_width, 16);
@@ -773,5 +1058,243 @@ mod tests {
         let eac_const = u64::from_be_bytes(encode_eac_alpha_block(&const_block));
         assert_eq!((eac_const >> 56) as u8, 173);
         assert_eq!((eac_const >> 48) & 0xF, 13);
+    }
+
+    fn decode_eac_test_block(block: &[u8]) -> [u8; 16] {
+        let word = u64::from_be_bytes(block.try_into().unwrap());
+        let base = ((word >> 56) & 0xff) as i32;
+        let mult = ((word >> 52) & 0xf) as i32;
+        let table = ((word >> 48) & 0xf) as usize;
+        let mut out = [0u8; 16];
+        for k in 0..16 {
+            let sel = ((word >> ((15 - k) * 3)) & 7) as usize;
+            let v = base + EAC_TABLES[table][sel] * mult;
+            out[k] = v.clamp(0, 255) as u8;
+        }
+        out
+    }
+
+    fn decode_etc2_test_rgb8_block(block: &[u8]) -> [[u8; 3]; 16] {
+        let w = u64::from_be_bytes(block.try_into().unwrap());
+        let diff = ((w >> 33) & 1) != 0;
+        let flip = ((w >> 32) & 1) != 0;
+        let mut base = [[0i32; 3]; 2];
+        if diff {
+            let r = ((w >> 59) & 0x1f) as i32;
+            let g = ((w >> 51) & 0x1f) as i32;
+            let b = ((w >> 43) & 0x1f) as i32;
+            let se = |v: i32| if v & 4 != 0 { v - 8 } else { v };
+            let dr = se(((w >> 56) & 7) as i32);
+            let dg = se(((w >> 48) & 7) as i32);
+            let db = se(((w >> 40) & 7) as i32);
+            for (c, (v, d)) in [(r, dr), (g, dg), (b, db)].into_iter().enumerate() {
+                let q1 = v + d;
+                base[0][c] = (v << 3) | (v >> 2);
+                base[1][c] = (q1 << 3) | (q1 >> 2);
+            }
+        } else {
+            for c in 0..3 {
+                let shift = 56 - c * 8;
+                let q0 = ((w >> (shift + 4)) & 0xf) as i32;
+                let q1 = ((w >> shift) & 0xf) as i32;
+                base[0][c] = (q0 << 4) | q0;
+                base[1][c] = (q1 << 4) | q1;
+            }
+        }
+        let t0 = ((w >> 37) & 7) as usize;
+        let t1 = ((w >> 34) & 7) as usize;
+        let msb = (w >> 16) & 0xffff;
+        let lsb = w & 0xffff;
+        let mut out = [[0u8; 3]; 16];
+        for x in 0..4usize {
+            for y in 0..4usize {
+                let k = x * 4 + y;
+                let si = if !flip {
+                    if x < 2 {
+                        0
+                    } else {
+                        1
+                    }
+                } else if y < 2 {
+                    0
+                } else {
+                    1
+                };
+                let sel = (((msb >> k) & 1) << 1) | ((lsb >> k) & 1);
+                let tb = if si == 0 { t0 } else { t1 };
+                let modv = match sel {
+                    0 => ETC_MODS[tb][0],
+                    1 => ETC_MODS[tb][1],
+                    2 => -ETC_MODS[tb][0],
+                    _ => -ETC_MODS[tb][1],
+                };
+                for c in 0..3 {
+                    out[k][c] = (base[si][c] + modv).clamp(0, 255) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn eac_alpha_lossless_const_and_binary_cutout() {
+        for a in [0u8, 1, 44, 89, 90, 128, 173, 254, 255] {
+            let block = [[17u8, 29, 133, a]; 16];
+            let dec = decode_eac_test_block(&encode_eac_alpha_block(&block));
+            assert_eq!(dec, [a; 16], "constant alpha {a} must be exact");
+        }
+        let mut bin = [[0u8; 4]; 16];
+        for (k, p) in bin.iter_mut().enumerate() {
+            p[3] = if (k / 4 + k % 4) % 2 == 0 { 255 } else { 0 };
+        }
+        let enc = encode_eac_alpha_block(&bin);
+        let dec = decode_eac_test_block(&enc);
+        for k in 0..16 {
+            assert_eq!(dec[k], bin[k][3], "binary cutout texel {k} must be exact");
+        }
+    }
+
+    #[test]
+    fn eac_alpha_preserves_cutout_thresholds_on_mixed_alpha() {
+        let vals = [0u8, 25, 45, 85, 96, 120, 145, 200, 255];
+        let mut block = [[30u8, 22, 140, 0]; 16];
+        for y in 0..4 {
+            for x in 0..4 {
+                block[x * 4 + y][3] = vals[(x + y * 2) % vals.len()];
+            }
+        }
+        let dec = decode_eac_test_block(&encode_eac_alpha_block(&block));
+        for k in 0..16 {
+            let s = block[k][3];
+            assert_eq!(dec[k] >= 90, s >= 90, "cutout 90 flip at texel {k}");
+            assert_eq!(dec[k] >= 128, s >= 128, "cutout 128 flip at texel {k}");
+            assert_eq!(dec[k] > 0, s > 0, "cutout 0 flip at texel {k}");
+        }
+    }
+
+    #[test]
+    fn cutout_encoding_dilates_white_matte_and_weights_downsample_by_alpha() {
+        assert_eq!(Etc2Mipchain::MAGIC, b"LGETC2V2");
+        let (w, h) = (16usize, 16usize);
+        let mut px = Vec::with_capacity(w * h * 4);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < 5 {
+                    px.extend_from_slice(&[255, 255, 255, 0]);
+                } else {
+                    px.extend_from_slice(&[28, 24, 132, 255]);
+                }
+            }
+        }
+
+        let clean = compress_etc2_level(w as u16, h as u16, &px, true, true);
+        assert_eq!(clean.len(), (w / 4) * (h / 4) * 16);
+        for by in 0..(h / 4) {
+            for bx in 0..(w / 4) {
+                let off = (by * (w / 4) + bx) * 16;
+                let da = decode_eac_test_block(&clean[off..off + 8]);
+                let dr = decode_etc2_test_rgb8_block(&clean[off + 8..off + 16]);
+                for x in 0..4 {
+                    let src_alpha = if bx * 4 + x < 5 { 0 } else { 255 };
+                    for y in 0..4 {
+                        let k = x * 4 + y;
+                        assert_eq!(da[k], src_alpha);
+                        assert!(
+                            dr[k][0] < 80 && dr[k][2] > 100,
+                            "RGB near cutout must stay skirt blue, got {:?}",
+                            dr[k]
+                        );
+                    }
+                }
+            }
+        }
+
+        let plain = compress_etc2_level(w as u16, h as u16, &px, true, false);
+        let matte_rgb = decode_etc2_test_rgb8_block(&plain[8..16])[0];
+        assert!(matte_rgb[0] > 200, "plain path keeps authored matte RGB: {matte_rgb:?}");
+
+        // Direct dilation helper keeps alpha unchanged and handles seedless images safely.
+        
+        let mut small = Vec::new();
+        small.extend_from_slice(&[255, 255, 255, 0]);
+        small.extend_from_slice(&[20, 30, 200, 255]);
+        small.extend_from_slice(&[255, 255, 255, 0]);
+        small.extend_from_slice(&[255, 255, 255, 0]);
+        dilate_transparent_rgb(2, 2, &mut small);
+        assert_eq!(small, vec![20, 30, 200, 0, 20, 30, 200, 255, 20, 30, 200, 0, 20, 30, 200, 0]);
+        let all_zero_a = vec![255u8, 255, 255, 0, 200, 200, 200, 0, 150, 150, 150, 0, 100, 100, 100, 0];
+        let mut az = all_zero_a.clone();
+        dilate_transparent_rgb(2, 2, &mut az);
+        assert_eq!(az, all_zero_a);
+
+        // Alpha-weighted 2x downsample ignores white alpha=0 RGB when another texel has alpha.
+        let quad = [
+            20u8, 40, 200, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+        ];
+        let (nw, nh, w_out) = downsample_2x(2, 2, &quad, true);
+        assert_eq!((nw, nh), (1, 1));
+        assert_eq!(w_out, vec![20, 40, 200, 64]);
+        let (_, _, plain_down) = downsample_2x(2, 2, &quad, false);
+        assert_eq!(plain_down, vec![196, 201, 241, 64]);
+
+        // Full alpha mipchain + v2 cache roundtrip.
+        let chain = build_etc2_mipchain(
+            RgbaImage {
+                width: w as u16,
+                height: h as u16,
+                pixels: px.clone(),
+            },
+            8,
+            true,
+            true,
+        );
+        assert!(chain.has_alpha);
+        assert!(chain.levels.len() >= 4);
+        for lv in chain.levels.iter().take(3) {
+            for chunk in lv.bytes.chunks_exact(16) {
+                let da = decode_eac_test_block(&chunk[..8]);
+                let dr = decode_etc2_test_rgb8_block(&chunk[8..]);
+                for k in 0..16 {
+                    if da[k] == 0 {
+                        assert!(dr[k][0] < 100, "mip alpha=0 texel should have blue RGB: {:?}", dr[k]);
+                    }
+                }
+            }
+        }
+        let encoded = chain.to_bytes();
+        assert_eq!(&encoded[..8], b"LGETC2V2");
+        assert_eq!(Etc2Mipchain::from_bytes(&encoded), Some(chain));
+        let mut v1 = encoded.clone();
+        v1[..8].copy_from_slice(b"LGETC2V1");
+        assert!(Etc2Mipchain::from_bytes(&v1).is_none());
+    }
+
+    #[test]
+    fn stage_alpha_cutout_scope_excludes_blends_and_non_discarding_alpha_tests() {
+        use crate::materials::{Blend, Stage};
+        for test in [1u8, 2, 4] {
+            let st = Stage {
+                blend: Blend::Opaque,
+                alpha_test: test,
+                ..Default::default()
+            };
+            assert!(stage_uses_alpha_cutout(&st));
+        }
+        for test in [0u8, 3, 5, 7] {
+            let st = Stage {
+                blend: Blend::Opaque,
+                alpha_test: test,
+                ..Default::default()
+            };
+            assert!(!stage_uses_alpha_cutout(&st));
+        }
+        for b in [Blend::Add, Blend::Filter, Blend::Alpha, Blend::AlphaAdd] {
+            let st = Stage {
+                blend: b,
+                alpha_test: 4,
+                ..Default::default()
+            };
+            assert!(!stage_uses_alpha_cutout(&st));
+        }
     }
 }

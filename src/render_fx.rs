@@ -516,7 +516,13 @@ pub fn register(
                 continue;
             };
             let tex = if crate::android::is_android() {
-                texture::load_gpu(assets, &path, !stage.clamp, true)?
+                texture::load_gpu(
+                    assets,
+                    &path,
+                    !stage.clamp,
+                    true,
+                    texture::stage_uses_alpha_cutout(&stage),
+                )?
             } else {
                 let image = texture::decode(assets, &path)?;
                 let tex = Texture2D::from_rgba8(image.width, image.height, &image.pixels);

@@ -416,7 +416,13 @@ fn load_layers(
                     tex.clone()
                 } else {
                     match if crate::android::is_android() {
-                        texture::load_gpu(assets, &path, true, true)
+                        texture::load_gpu(
+                            assets,
+                            &path,
+                            true,
+                            true,
+                            texture::stage_uses_alpha_cutout(&stage),
+                        )
                     } else {
                         texture::decode(assets, &path).map(upload)
                     } {

@@ -743,7 +743,13 @@ impl Steam {
                         continue;
                     };
                     let t = if crate::android::is_android() {
-                        texture::load_gpu(assets, &path, false, true)?
+                        texture::load_gpu(
+                        assets,
+                        &path,
+                        false,
+                        true,
+                        texture::stage_uses_alpha_cutout(&stage),
+                    )?
                     } else {
                         let image = texture::decode(assets, &path)?;
                         let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
@@ -1260,7 +1266,13 @@ impl Attached {
                     continue;
                 };
                 let t = if crate::android::is_android() {
-                    texture::load_gpu(assets, &path, false, true)?
+                    texture::load_gpu(
+                        assets,
+                        &path,
+                        false,
+                        true,
+                        texture::stage_uses_alpha_cutout(&stage),
+                    )?
                 } else {
                     let image = texture::decode(assets, &path)?;
                     let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);

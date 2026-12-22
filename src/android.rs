@@ -405,7 +405,7 @@ pub fn etc2_cache_dir() -> Option<PathBuf> {
     if !is_android() {
         return None;
     }
-    let dir = storage_root().join("cache").join("etc2_v1");
+    let dir = storage_root().join("cache").join("etc2_v2");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir)
 }
@@ -908,22 +908,60 @@ pub fn show_credits_dialog() -> bool {
     call_activity_void("showCreditsDialog")
 }
 
-/// Ask the activity to drop the render buffer from the sharp launcher size to the
-/// game buffer (`MainActivity.enterGameRenderMode()`). The short side of the game
-/// buffer is preset-aware and handed to the activity through
-/// `render_short_side.txt` so weaker GPUs can render fewer pixels.
-/// Returns `true` when the call was made.
-pub fn enter_game_render_mode() -> bool {
-    let short_side = match active_preset().effective() {
-        PerformancePreset::Balanced => 480,
-        PerformancePreset::Performance => 400,
-        PerformancePreset::Quality | PerformancePreset::Auto => 540,
-    };
-    if is_android() {
-        let root = storage_root();
-        let _ = std::fs::create_dir_all(&root);
-        let _ = std::fs::write(root.join("render_short_side.txt"), short_side.to_string());
+/// Short side (px) of the game render buffer for a `preferences::SIZES` index.
+/// `MainActivity.readGameShortSide()` accepts 280..=1080 and `computeRenderSize`
+/// scales down to `gameShortSide` (never upscaling a smaller phone surface), so
+/// 1440p and 4K menu choices cap at 1080 while the other entries keep their own
+/// short side (600, 768, 680, 720, 900, 1080). Independent of performance preset.
+pub(crate) fn game_render_short_side(res: usize) -> u32 {
+    let (w, h) = crate::preferences::SIZES
+        .get(res)
+        .copied()
+        .unwrap_or(crate::preferences::SIZES[2]);
+    w.min(h).min(1080)
+}
+
+/// Game-buffer dimensions for a raw phone surface of `(raw_w, raw_h)`, mirroring
+/// `MainActivity.computeRenderSize` in game mode with `gameShortSide` set from
+/// [`game_render_short_side`]. Phone aspect ratio is preserved, dimensions are
+/// rounded down to even numbers (`& ~1`, minimum 2), and a surface whose short
+/// side already fits the target is returned unchanged (never upscaled).
+/// Zero raw dimensions return `(0, 0)` ("surface size unknown").
+pub(crate) fn game_render_size(raw_w: u32, raw_h: u32, res: usize) -> (u32, u32) {
+    if raw_w == 0 || raw_h == 0 {
+        return (0, 0);
     }
+    let target = game_render_short_side(res);
+    let short = raw_w.min(raw_h);
+    if short <= target {
+        return (raw_w, raw_h);
+    }
+    let scale = target as f32 / short as f32;
+    let w = (((raw_w as f32 * scale).round() as u32) & !1).max(2);
+    let h = (((raw_h as f32 * scale).round() as u32) & !1).max(2);
+    (w, h)
+}
+
+/// Wrap the `SIZES` index in either direction (used by launcher and Video rows).
+pub(crate) fn cycle_resolution(current: usize, delta: i32) -> usize {
+    (current as i32 + delta).rem_euclid(crate::preferences::SIZES.len() as i32) as usize
+}
+
+/// Ask the activity to drop the render buffer from the sharp launcher size to the
+/// selected game render buffer (`MainActivity.enterGameRenderMode()`). The short
+/// side is taken from the saved `resolution` preference (`SIZES`, capped at 1080)
+/// and handed to the activity through `render_short_side.txt`. Called on game start
+/// and on Video settings Apply when the resolution changed, never from launcher.
+/// Returns `true` when the activity call was made.
+pub fn enter_game_render_mode() -> bool {
+    if !is_android() {
+        return false;
+    }
+    let short_side =
+        game_render_short_side(crate::preferences::Preferences::load().resolution);
+    let root = storage_root();
+    let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::write(root.join("render_short_side.txt"), short_side.to_string());
     call_activity_void("enterGameRenderMode")
 }
 
@@ -1147,11 +1185,14 @@ fn initial_browse_dir(root: &Path) -> PathBuf {
 /// or the built-in folder browser) and automatically copies the archives into `<root>/base`.
 pub async fn wait_for_data(initial: PathBuf) -> Result<Assets> {
     let assets = wait_for_data_inner(initial).await?;
-    // The launcher is drawn in a sharp, (almost) native-resolution buffer. The game itself keeps
-    // running in the small buffer it was tuned for, so switch before it starts.
+    // The launcher is drawn in a sharp, (almost) native-resolution buffer. Switch to the
+    // selected game render short side once the game actually starts, not inside launcher.
+    let selected_res = crate::preferences::Preferences::load().resolution;
     if enter_game_render_mode() {
+        let target_short = game_render_short_side(selected_res) as f32 + 1.;
         let start = std::time::Instant::now();
-        while macroquad::prelude::screen_width().min(macroquad::prelude::screen_height()) > 600.
+        while macroquad::prelude::screen_width().min(macroquad::prelude::screen_height())
+            > target_short
             && start.elapsed() < std::time::Duration::from_millis(2500)
         {
             clear_background(BLACK);
@@ -1296,17 +1337,18 @@ async fn wait_for_data_inner(initial: PathBuf) -> Result<Assets> {
         frame = frame.wrapping_add(1);
         let (w, h) = (screen_width(), screen_height());
         // UI scale: the launcher renders at (almost) native resolution; the panel is
-        // 960x560 design units and always fits the screen.
-        let s = (h / 560.)
+        // 960x620 design units (room for FPS, Graphics, Resolution and Touch rows)
+        // and always fits the screen.
+        let s = (h / 620.)
             .clamp(0.65, 2.4)
             .min(w / 1000.)
-            .min((h - 24.).max(200.) / 560.);
+            .min((h - 24.).max(200.) / 620.);
         clear_background(Color::from_hex(0x141118));
         let panel = Rect::new(
             (w - 960. * s).max(20.) * 0.5,
-            (h - 560. * s).max(16.) * 0.5,
+            (h - 620. * s).max(16.) * 0.5,
             (w - 40.).min(960. * s),
-            (h - 32.).min(560. * s),
+            (h - 32.).min(620. * s),
         );
         draw_rectangle(panel.x, panel.y, panel.w, panel.h, Color::from_hex(0x221b29));
         draw_rectangle_lines(
@@ -1517,8 +1559,88 @@ async fn wait_for_data_inner(initial: PathBuf) -> Result<Assets> {
                 }
             }
 
+            // Game Render Resolution Row (< preset value >). Only persists preferences;
+            // applied on game start by `wait_for_data` via `enter_game_render_mode`.
+            let res_y = preset_y + 52. * s;
+            draw_text_fit(
+                "Resolution:",
+                x,
+                res_y + 31. * s,
+                23. * s,
+                140. * s,
+                Color::from_hex(0xf3e5c8),
+            );
+            let (rw, rh) = crate::preferences::SIZES
+                .get(prefs.resolution)
+                .copied()
+                .unwrap_or(crate::preferences::SIZES[2]);
+            let short = game_render_short_side(prefs.resolution);
+            let prev_res_btn = Rect::new(x + 150. * s, res_y, 64. * s, 44. * s);
+            let value_res_btn = Rect::new(x + 224. * s, res_y, 560. * s, 44. * s);
+            let next_res_btn = Rect::new(x + 794. * s, res_y, 64. * s, 44. * s);
+            let mut res_delta: i32 = 0;
+            for (rect, label, delta) in [(prev_res_btn, "<", -1i32), (next_res_btn, ">", 1i32)] {
+                draw_rectangle(rect.x, rect.y, rect.w, rect.h, Color::from_hex(0x5c3d6e));
+                draw_rectangle_lines(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    1.5 * s,
+                    Color::from_hex(0xe8daef),
+                );
+                draw_text_fit(
+                    label,
+                    rect.x + 22. * s,
+                    rect.y + 31. * s,
+                    24. * s,
+                    rect.w - 32. * s,
+                    Color::from_hex(0xfff2d6),
+                );
+                if pointer_pressed && rect.contains(pointer_pos) {
+                    res_delta = delta;
+                }
+            }
+            draw_rectangle(
+                value_res_btn.x,
+                value_res_btn.y,
+                value_res_btn.w,
+                value_res_btn.h,
+                Color::from_hex(0x2f2638),
+            );
+            draw_rectangle_lines(
+                value_res_btn.x,
+                value_res_btn.y,
+                value_res_btn.w,
+                value_res_btn.h,
+                1.5 * s,
+                Color::from_hex(0x7c6750),
+            );
+            draw_text_fit(
+                &format!("{short}p ({rw} x {rh})"),
+                value_res_btn.x + 20. * s,
+                res_y + 31. * s,
+                22. * s,
+                value_res_btn.w - 32. * s,
+                Color::from_hex(0xfff2d6),
+            );
+            if pointer_pressed && value_res_btn.contains(pointer_pos) {
+                res_delta = 1;
+            }
+            if res_delta != 0 {
+                prefs.resolution = cycle_resolution(prefs.resolution, res_delta);
+                let _ = prefs.save();
+                let nshort = game_render_short_side(prefs.resolution);
+                status = i18n::pick(
+                    format!("Game render {nshort}p short side (phone ratio kept). Applies on game start."),
+                    format!(
+                        "Разрешение игры: {nshort}p по короткой стороне (пропорции телефона). Вкл. при запуске."
+                    ),
+                );
+            }
+
             // Touch Controls & Gamepad Mode Row (Touch Auto / On / Off + Edit Touch HUD)
-            let ctrl_y = preset_y + 52. * s;
+            let ctrl_y = res_y + 52. * s;
             draw_text_fit(
                 "Controls:",
                 x,
@@ -1904,5 +2026,60 @@ mod tests {
             PerformancePreset::Balanced.detail_error_threshold()
                 > PerformancePreset::Quality.detail_error_threshold()
         );
+    }
+
+    #[test]
+    fn game_render_short_side_caps_at_1080_and_cycles_all_choices() {
+        let expected = [600u32, 768, 680, 720, 900, 1080, 1080, 1080];
+        assert_eq!(crate::preferences::SIZES.len(), expected.len());
+        for (res, &want) in expected.iter().enumerate() {
+            let short = game_render_short_side(res);
+            assert_eq!(short, want);
+            // Java's readGameShortSide() only accepts 280..=1080.
+            assert!((280..=1080).contains(&short));
+        }
+        assert_eq!(cycle_resolution(0, -1), 7);
+        assert_eq!(cycle_resolution(7, 1), 0);
+        assert_eq!(cycle_resolution(2, 1), 3);
+        assert_eq!(cycle_resolution(2, -1), 1);
+        assert_eq!(game_render_short_side(usize::MAX), 680);
+        assert_eq!(game_render_size(2400, 1080, usize::MAX), game_render_size(2400, 1080, 2));
+    }
+
+    #[test]
+    fn game_render_size_matches_android_compute_render_size_rules() {
+        // Zero raw guard.
+        assert_eq!(game_render_size(0, 1080, 5), (0, 0));
+        assert_eq!(game_render_size(2400, 0, 5), (0, 0));
+
+        // Typical 2400x1080 (20:9) phone: short side 1080, aspect 20:9 kept.
+        assert_eq!(game_render_size(2400, 1080, 0), (1332, 600)); // scale 600/1080
+        assert_eq!(game_render_size(2400, 1080, 2), (1510, 680)); // 1200x680 preset -> 680 short
+        assert_eq!(game_render_size(2400, 1080, 5), (2400, 1080)); // raw fits target -> unchanged
+        // 1440p and 4K presets cap at 1080 short side and keep phone ratio (20:9, not 16:9).
+        assert_eq!(game_render_size(2400, 1080, 6), (2400, 1080));
+        assert_eq!(game_render_size(2400, 1080, 7), (2400, 1080));
+
+        // Higher-res phone (3200x1440): 1440p preset downsamples to 1080 short side.
+        assert_eq!(game_render_size(3200, 1440, 5), (2400, 1080));
+        assert_eq!(game_render_size(3200, 1440, 6), (2400, 1080));
+        assert_eq!(game_render_size(3200, 1440, 7), (2400, 1080));
+
+        // Portrait surfaces also scale by their own short side.
+        assert_eq!(game_render_size(1080, 2400, 0), (600, 1332));
+
+        // Never upscales a surface whose short side is below target.
+        assert_eq!(game_render_size(1600, 720, 5), (1600, 720));
+        assert_eq!(game_render_size(1600, 720, 6), (1600, 720));
+
+        // Dimensions are even (or raw when already fitting) and ratio kept closely.
+        for res in 0..crate::preferences::SIZES.len() {
+            for (rw, rh) in [(2400u32, 1080u32), (2340, 1080), (2960, 1440), (1080, 2400)] {
+                let (w, h) = game_render_size(rw, rh, res);
+                assert!(w >= 2 && h >= 2);
+                assert_eq!(w.min(h), game_render_short_side(res).min(rw.min(rh)));
+                assert!((w as f32 / h as f32 - rw as f32 / rh as f32).abs() < 0.01);
+            }
+        }
     }
 }

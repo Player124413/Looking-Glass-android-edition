@@ -621,7 +621,7 @@ impl Character {
                 tex.clone()
             } else {
                 let tex = if crate::android::is_android() {
-                    texture::load_gpu(assets, &path, true, true)?
+                    texture::load_gpu(assets, &path, true, true, true)?
                 } else {
                     let image = texture::decode(assets, &path)?;
                     let tex = Texture2D::from_rgba8(image.width, image.height, &image.pixels);

@@ -29,6 +29,29 @@ impl Rule {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerMode {
+    Hidden,
+    Orbit,
+    Endpoint,
+}
+
+fn marker_mode(rule: Rule) -> MarkerMode {
+    match rule.kind {
+        0 => MarkerMode::Hidden,
+        2 | 3 => MarkerMode::Orbit,
+        _ => MarkerMode::Endpoint,
+    }
+}
+
+fn marker_color(kind: u8) -> &'static str {
+    if kind == 4 {
+        "red"
+    } else {
+        "blue"
+    }
+}
+
 fn endpoint(ctx: &combat::Context<'_>, eye: Vec3, direction: Vec3, rule: Rule) -> Option<Vec3> {
     if rule.kind == 0 || !eye.is_finite() {
         return None;
@@ -53,8 +76,16 @@ pub struct Sight {
     /// None suppresses the marker for menus, performances and unavailable weapons.
     pub weapon: Option<usize>,
 }
+/// Draw scale for the pointer's original sprites. 0.2 plus 0.1 opacity made the dot nearly
+/// invisible at mobile resolutions; half scale with full authored opacity keeps a crisp solid
+/// point without spreading into a wide additive flare.
+const POINTER_SCALE: f32 = 0.5;
+
 pub struct Pointer {
     effect: Attached,
+    /// fgame Player reticle types 2 and 3: two emitters orbit the tracked enemy.
+    orbit: [Attached; 2],
+    clock: f32,
     rules: Vec<Rule>,
     age: f32,
     previous: Option<(usize, Vec3)>,
@@ -68,13 +99,15 @@ impl Pointer {
             ))?);
         }
         let materials = crate::texture::read_materials(assets)?;
-        let mut effect = Attached::load(assets, "fx_emitter_target", &materials)?
+        // Keep the original fx_emitter_target sprite opacity; attenuating it (and squaring
+        // alpha again in the alpha-additive blend) is what made the mobile dot translucent.
+        let effect = Attached::load(assets, "fx_emitter_target", &materials)?
             .context("Missing aim marker emitters")?;
-        // Overlapping additive births otherwise turn this sight into a large,
-        // saturated flare. Keep the local artwork as a subdued aiming point.
-        effect.attenuate(0.1);
+        let orbit = [effect.fork(), effect.fork()];
         Ok(Self {
             effect,
+            orbit,
+            clock: 0.,
             rules,
             age: 0.,
             previous: None,
@@ -90,13 +123,55 @@ impl Pointer {
     ) {
         let point = sight.weapon.and_then(|weapon| {
             let rule = *self.rules.get(weapon)?;
-            Some((
-                weapon,
-                rule,
-                endpoint(ctx, sight.eye, sight.direction, rule)?,
-            ))
+            Some((weapon, rule))
         });
-        let Some((weapon, rule, position)) = point else {
+        let Some((weapon, rule)) = point else {
+            self.previous = None;
+            self.age = 0.;
+            self.clock = 0.;
+            return;
+        };
+        if marker_mode(rule) == MarkerMode::Orbit {
+            // Types 2 (cards, jacks) and 3 (mallet) mark only the tracked enemy:
+            // two blue target emitters orbit it on opposite sides.
+            self.previous = None;
+            self.age = 0.;
+            let target = crate::weapons::acquire_target(ctx, sight.eye, sight.direction)
+                .and_then(|id| ctx.targets.iter().find(|t| t.id == id));
+            let Some(target) = target else {
+                self.clock = 0.;
+                return;
+            };
+            self.clock += dt.clamp(0., 0.1);
+            let radius = target.half.length() * 0.5;
+            let center = target.center;
+            for (i, orbit) in self.orbit.iter_mut().enumerate() {
+                let sign = if i == 0 { 1. } else { -1. };
+                orbit.draw(
+                    self.clock,
+                    POINTER_SCALE,
+                    |t, _| {
+                        let (sin, cos) = (t * 8.).sin_cos();
+                        crate::skeletal::Transform {
+                            translation: center + vec3(cos, sin, 0.) * radius * sign,
+                            rotation: Quat::IDENTITY,
+                        }
+                    },
+                    |name, _, _| name == "blue",
+                    camera,
+                    atmosphere,
+                );
+            }
+            return;
+        }
+        self.clock = 0.;
+        if marker_mode(rule) != MarkerMode::Endpoint {
+            self.previous = None;
+            self.age = 0.;
+            return;
+        }
+        let position = endpoint(ctx, sight.eye, sight.direction, rule);
+        let Some(position) = position else {
             self.previous = None;
             self.age = 0.;
             return;
@@ -112,10 +187,10 @@ impl Pointer {
         }
         self.previous = Some((weapon, position));
         self.age += dt.clamp(0., 0.1);
-        let color = if rule.kind == 4 { "red" } else { "blue" };
+        let color = marker_color(rule.kind);
         self.effect.draw(
             self.age,
-            0.2,
+            POINTER_SCALE,
             |_, _| crate::skeletal::Transform {
                 translation: position,
                 rotation: Quat::IDENTITY,
@@ -245,5 +320,49 @@ mod tests {
         assert_eq!(rule.range, 3000.);
         assert_eq!(Rule::read("").unwrap().kind, 1);
         assert!(Rule::read("maxrange NaN").is_err());
+    }
+
+    #[test]
+    fn marker_rules_and_visible_scale_match_reticle_types() {
+        assert_eq!(
+            marker_mode(Rule {
+                kind: 0,
+                range: 1000.
+            }),
+            MarkerMode::Hidden
+        );
+        assert_eq!(
+            marker_mode(Rule {
+                kind: 2,
+                range: 1000.
+            }),
+            MarkerMode::Orbit
+        );
+        assert_eq!(
+            marker_mode(Rule {
+                kind: 3,
+                range: 1000.
+            }),
+            MarkerMode::Orbit
+        );
+        assert_eq!(
+            marker_mode(Rule {
+                kind: 1,
+                range: 1000.
+            }),
+            MarkerMode::Endpoint
+        );
+        assert_eq!(
+            marker_mode(Rule {
+                kind: 4,
+                range: 1000.
+            }),
+            MarkerMode::Endpoint
+        );
+        assert_eq!(marker_color(4), "red");
+        for k in [1u8, 2, 3] {
+            assert_eq!(marker_color(k), "blue");
+        }
+        assert!(POINTER_SCALE > 0.2 && POINTER_SCALE <= 0.75);
     }
 }

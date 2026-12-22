@@ -34,6 +34,7 @@ const EXACT: &[(&str, &str)] = &[
     ),
     ("FPS Limit:", "Лимит FPS:"),
     ("Graphics:", "Графика:"),
+    ("Resolution:", "Разрешение:"),
     ("Controls:", "Управление:"),
     ("Unlimited", "Без лимита"),
     ("Auto", "Авто"),

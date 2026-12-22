@@ -1422,7 +1422,7 @@ impl Model {
                 t.clone()
             } else {
                 let t = if crate::android::is_android() {
-                    texture::load_gpu(assets, &path, true, true)?
+                    texture::load_gpu(assets, &path, true, true, true)?
                 } else {
                     let image = texture::decode(assets, &path)?;
                     let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);

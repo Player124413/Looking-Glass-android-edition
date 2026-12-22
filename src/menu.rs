@@ -635,9 +635,11 @@ impl Menu {
                 let rows: Vec<(String, f32)> = match page {
                     Page::Video => vec![
                         (
-                            format!(
-                                "{} x {}",
-                                SIZES[self.draft.resolution].0, SIZES[self.draft.resolution].1
+                            video_resolution_row_text(
+                                self.draft.resolution,
+                                crate::android::is_android(),
+                                screen_width(),
+                                screen_height(),
                             ),
                             104.,
                         ),
@@ -1071,8 +1073,16 @@ impl Menu {
                 Rect::new(48., 319., 256., 64.),
                 1.,
             );
+            let android = crate::android::is_android();
             for (title, y) in [
-                ("Window Resolution", 76.),
+                (
+                    if android {
+                        "Game Resolution"
+                    } else {
+                        "Window Resolution"
+                    },
+                    76.,
+                ),
                 ("Display Mode", 156.),
                 ("Performance Profile", 224.),
             ] {
@@ -1080,15 +1090,10 @@ impl Menu {
                     .font
                     .draw(canvas, title, Rect::new(65., y, 226., 26.), 24., ink);
             }
-            let preset = match SIZES[self.draft.resolution] {
-                (1920, 1080) => "Full HD / 1080p",
-                (2560, 1440) => "QHD / 1440p (2K)",
-                (3840, 2160) => "Ultra HD / 4K",
-                _ => "",
-            };
+            let preset = video_resolution_note(self.draft.resolution, android);
             self.ui
                 .font
-                .draw(canvas, preset, Rect::new(65., 131., 226., 21.), 18., ink);
+                .draw(canvas, &preset, Rect::new(65., 131., 226., 21.), 18., ink);
             self.ui.font.draw(
                 canvas,
                 "Balances detail, lights & shadows.",
@@ -1601,7 +1606,8 @@ impl Menu {
                                     as usize
                             }
                             Click::Apply => {
-                                let display_changed = prefs.resolution != self.draft.resolution
+                                let res_changed = prefs.resolution != self.draft.resolution;
+                                let display_changed = res_changed
                                     || prefs.fullscreen != self.draft.fullscreen
                                     || prefs.performance_preset != self.draft.performance_preset
                                     || prefs.fps_limit != self.draft.fps_limit;
@@ -1611,6 +1617,11 @@ impl Menu {
                                         audio.settings = self.draft_audio;
                                         if display_changed {
                                             prefs.display();
+                                        }
+                                        // On Android `Preferences::display()` leaves the surface
+                                        // alone; apply a changed game render size through game mode.
+                                        if res_changed {
+                                            crate::android::enter_game_render_mode();
                                         }
                                         self.open(Page::Settings, prefs, audio.settings);
                                         self.message = "Settings saved".into();
@@ -1656,6 +1667,52 @@ impl Menu {
         }
     }
 }
+
+/// Reference raw phone surface at 1080 on the short side with the screen's aspect
+/// ratio. Java's `computeRenderSize` scales uniformly from `(rawWidth, rawHeight)`,
+/// so the scaled game-buffer size only depends on aspect ratio and target short side
+/// (never upscales past raw). Used so Video row 0 never mistakes the current, already
+/// downscaled framebuffer (e.g. 540p) for the phone's native surface size.
+fn android_reference_raw_size(w: f32, h: f32) -> (u32, u32) {
+    if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+        return (2400, 1080);
+    }
+    let short = w.min(h);
+    let rw = (w * 1080. / short).round().max(2.) as u32;
+    let rh = (h * 1080. / short).round().max(2.) as u32;
+    (rw, rh)
+}
+
+/// Video row 0 label. Desktop keeps `SIZES` window dimensions; on Android it shows
+/// `game_render_size` at the phone's aspect ratio and 1080-short-side cap.
+fn video_resolution_row_text(res: usize, android: bool, screen_w: f32, screen_h: f32) -> String {
+    let (w, h) = SIZES.get(res).copied().unwrap_or(SIZES[2]);
+    if !android {
+        return format!("{w} x {h}");
+    }
+    let (raw_w, raw_h) = android_reference_raw_size(screen_w, screen_h);
+    let (rw, rh) = crate::android::game_render_size(raw_w, raw_h, res);
+    format!("{rw} x {rh}")
+}
+
+/// Sub-caption under Video row 0.
+fn video_resolution_note(res: usize, android: bool) -> String {
+    let (w, h) = SIZES.get(res).copied().unwrap_or(SIZES[2]);
+    if !android {
+        let preset = match (w, h) {
+            (1920, 1080) => "Full HD / 1080p",
+            (2560, 1440) => "QHD / 1440p (2K)",
+            (3840, 2160) => "Ultra HD / 4K",
+            _ => "",
+        };
+        return preset.to_owned();
+    }
+    format!(
+        "Phone ratio, {}p short",
+        crate::android::game_render_short_side(res)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,5 +1744,35 @@ mod tests {
             Page::ConfirmLoad(Slot::Quick).parent(),
             Some(Page::LoadSave)
         );
+    }
+
+    #[test]
+    fn video_resolution_labels_reflect_android_game_mode_and_desktop_window() {
+        // Desktop is unchanged (`SIZES` window size and original captions).
+        assert_eq!(video_resolution_row_text(0, false, 960., 540.), "800 x 600");
+        assert_eq!(video_resolution_row_text(7, false, 960., 540.), "3840 x 2160");
+        assert_eq!(video_resolution_note(5, false), "Full HD / 1080p");
+        assert_eq!(video_resolution_note(6, false), "QHD / 1440p (2K)");
+        assert_eq!(video_resolution_note(7, false), "Ultra HD / 4K");
+        assert_eq!(video_resolution_note(0, false), "");
+
+        // Android from an already-downscaled 16:9 game buffer (960x540): choosing 1080p,
+        // 1440p or 4K gives 1080 short side (not stuck at 540, and not 4K pixels).
+        assert_eq!(video_resolution_row_text(5, true, 960., 540.), "1920 x 1080");
+        assert_eq!(video_resolution_row_text(6, true, 960., 540.), "1920 x 1080");
+        assert_eq!(video_resolution_row_text(7, true, 960., 540.), "1920 x 1080");
+        assert_eq!(video_resolution_note(6, true), "Phone ratio, 1080p short");
+        assert_eq!(video_resolution_note(7, true), "Phone ratio, 1080p short");
+
+        // 20:9 phone (2400x1080): short-side presets keep 20:9 aspect instead of 16:9.
+        assert_eq!(video_resolution_row_text(0, true, 2400., 1080.), "1332 x 600");
+        assert_eq!(video_resolution_row_text(5, true, 2400., 1080.), "2400 x 1080");
+        assert_eq!(video_resolution_row_text(7, true, 2400., 1080.), "2400 x 1080");
+        assert_eq!(video_resolution_note(5, true), "Phone ratio, 1080p short");
+        assert_eq!(video_resolution_note(0, true), "Phone ratio, 600p short");
+
+        // Degenerate surface dimensions fall back safely.
+        assert_eq!(video_resolution_row_text(5, true, 0., 0.), "2400 x 1080");
+        assert_eq!(android_reference_raw_size(f32::NAN, 100.), (2400, 1080));
     }
 }
